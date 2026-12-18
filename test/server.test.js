@@ -1,4 +1,10 @@
 import test from 'node:test';
+import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {randomBytes} from 'node:crypto';
+import {historyStore,clearHistory,snapshotOf} from '../src/history.js';
+import {compare} from '../src/analysis.js';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -59,6 +65,10 @@ function fixture() {
         if (this.drop) throw Error('dummy-value');
         return Response.json({msgId:71});
       }
+      if (this.mock?.[path]) {
+        const response=this.mock[path](parsed,options);
+        return response instanceof Response ? response : Response.json(response);
+      }
       return Response.json({
         '/state':this.state(),
         '/chat/thread':{threadId:61,dlgType:2,subject:'Обсуждение',isAllowReplay:this.mode,senderId:62},
@@ -80,11 +90,11 @@ function fixture() {
   };
 }
 
-async function connect(t, db=fixture(), forms=true) {
+async function connect(t, db=fixture(), forms=true, options={}) {
   const vault = { read:() => ({...db.record}),select:(generation,id) => {
     assert.equal(generation,db.record.generation); db.record.selected=id;
   }};
-  const server = createServer(vault,{interval:0,fetchImpl:db.request.bind(db)});
+  const server = createServer(vault,{...options,interval:0,fetchImpl:db.request.bind(db)});
   const client = new Client(info,{capabilities:forms ? {elicitation:{form:{}}} : {}});
   if (forms) client.setRequestHandler(ElicitRequestSchema, async r => {
     db.preview = r.params.message;
@@ -107,7 +117,7 @@ async function connect(t, db=fixture(), forms=true) {
     assert.equal(selected.current,roleId);
     return selected;
   };
-  return {db,call,choose};
+  return {db,call,choose,client};
 }
 
 test('stdio discovery from another cwd without credentials or network',async t=>{
@@ -116,8 +126,8 @@ test('stdio discovery from another cwd without credentials or network',async t=>
     args:[fileURLToPath(new URL('../src/cli.js',import.meta.url)),'serve'],cwd:fileURLToPath(new URL('.',import.meta.url))}));
   t.after(()=>c.close());
   const {tools}=await c.listTools();
-  assert.equal(tools.length,15);
-  assert.equal(tools.find(v=>v.name==='send_message').annotations.readOnlyHint,false);
+  assert.ok(tools.some(v=>v.name==='compare_periods'));
+  assert.ok(!tools.some(v=>['send_message','create_dialog'].includes(v.name)));
   assert.ok((await c.callTool({name:'roles',arguments:{url:'invalid'}})).isError);
 });
 
@@ -237,6 +247,255 @@ test('draft is bound to sender and invalidated even when switching back',async t
   await choose(1); await choose(0);
   assert.equal((await call('send_message',{draftId})).code,'DRAFT');
   assert.equal(db.deliveries,0);
+});
+
+test('materials require an exact fresh diary match and validated file format',async t=>{
+  const {db,client,call,choose}=await connect(t);
+  let lock=false, pdf=true;
+  db.mock={
+    '/student/getPrsDiary':()=>({lesson:[{date:dates.from,id:1,subject:'А',part:[
+      {cat:'DZ',hasTask:true,viewLimitDt:lock?'2100-01-01':null,variant:[{id:2,file:[{id:3,fileName:'test.pdf'}]}]}]}]}),
+    '/files/HOMEWORK_VARIANT/2/3':()=>new Response(pdf?'%PDF-test':'html',{headers:{'content-type':'application/pdf'}})
+  };
+  await choose(0);
+  const args={...student,...dates};
+  const {fileKey}=(await call('study_plan',args)).lessons[0].files[0];
+  const result=await client.callTool({name:'material',arguments:{...args,fileKey}});
+  assert.equal(result.content[0].resource.mimeType,'application/pdf');
+  pdf=false;
+  assert.equal((await call('material',{...args,fileKey})).code,'FILE');
+  lock=true;
+  assert.equal((await call('material',{...args,fileKey})).code,'FILE');
+  await choose(1);
+  lock=false;
+  assert.equal((await call('material',{...args,fileKey})).code,'FILE');
+});
+
+test('scheduled briefing covers past and upcoming windows with chat opt-in only',async t=>{
+  const {call,choose,db}=await connect(t);
+  await choose(0);
+  const weekly=await call('briefing',{mode:'weekly'});
+  assert.equal(weekly.report.to,weekly.today);
+  assert.ok(weekly.upcoming.from>weekly.today);
+  assert.equal(db.calls.some(c=>c.path.startsWith('/chat')),false);
+  assert.equal((await call('briefing',{mode:'daily',includeInbox:true})).inbox.coverage.length,1);
+});
+
+function tempFolder(t) {
+  const dir=mkdtempSync(join(tmpdir(),'eschool-test-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  return dir;
+}
+test('opt-in encrypted history, corrected grades, separated roles and interrupted reads',async t=>{
+  const dir=tempFolder(t), secret=randomBytes(32).toString('base64');
+  const history=historyStore(secret,dir);
+  const {db,choose,call}=await connect(t,fixture(),true,{history});
+  await choose(0);
+  const args={...term,...dates};
+  assert.equal((await call('changes',args)).baseline,true);
+  assert.equal((await call('changes',args)).total,0);
+  assert.equal(readFileSync(join(dir,'history.bin')).includes('Музыка'),false);
+  db.mock={'/student/getDiaryPeriod_':()=>[{unitId:81,startDt:dates.from,part:[{mrkWt:2,mark:[{markValue:'5'}]}]}]};
+  db.failure='/student/getPrsDiary'; db.status=403;
+  assert.equal((await call('changes',args)).code,'ACCESS');
+  assert.equal((await call('change_log',term)).available,0);
+  assert.equal((await call('changes',args)).events[0].kind,'mark');
+  await choose(1);
+  assert.equal((await call('changes',args)).baseline,true);
+  assert.equal((await call('change_log',term)).available,0);
+  await choose(0);
+  assert.equal((await call('change_log',term)).available,1);
+  writeFileSync(join(dir,'history.bin'),'broken');
+  assert.equal((await call('changes',args)).code,'HISTORY');
+  clearHistory(dir);
+  assert.equal((await call('changes',args)).baseline,true);
+});
+test('history respects rolling ranges, hashes tasks, rejects stale updates and expires',t=>{
+  const dir=tempFolder(t);
+  let now=1;
+  const store=historyStore(randomBytes(32).toString('base64'),dir,()=>now);
+  const snap=(text,when)=>snapshotOf([],{...dates,from:when,lessons:[
+    {id:1,date:when,subject:'А',tasks:[text],files:[]},
+    {id:2,date:dates.to,subject:'Б',tasks:[text],files:[]}
+  ]},[]);
+  const first=snap('one',dates.from);
+  assert.ok(!JSON.stringify(first).includes('one'));
+  store(['a'],first,now);
+  now++;
+  assert.throws(()=>store(['a'],first,0),e=>e.code==='STALE');
+  const next=snap('two','2026-01-13');
+  next.items=Object.fromEntries(Object.entries(next.items).filter(([,v])=>v.date===dates.to));
+  assert.equal(store(['a'],next,now).total,1);
+  assert.equal(store(['b']).lastCheck,null);
+  now+=31*24*60*60_000;
+  assert.equal(store(['a']).lastCheck,null);
+});
+
+test('staff reports restrict classes, teacher lessons and school journals, suppress small groups',async t=>{
+  const {db,choose,call}=await connect(t);
+  const lesson={lessonId:10,groupId:20,unitId:30,orgId:21,lessonNum:1,lessonDt:dates.from,teacherId:13,classroomName:'А'};
+  const old=db.state.bind(db);
+  db.state=()=>{const state=old();state.user.currentPosition.myGroups=[{groupId:20,groupName:'Класс'}];return state;};
+  db.positions.push({...parent,userId:16,posTypeCode:'CT'});
+  let size=2;
+  db.mock={
+    '/lesson/schedule':()=>[lesson,{...lesson,lessonId:11,teacherId:17,groupId:22}],
+    '/journal/attends/dict':()=>[{id:2,isAbsence:true}],
+    '/journal/getFullJur/':url=>({journal:{groupId:Number(url.searchParams.get('groupId')),unitId:30,
+      lesson:[{id:Number(url.searchParams.get('lesId')),part:[{id:7,cat:'KR'}]}],
+      user:Array.from({length:size},(_,i)=>({userId:i+1,fio:'hidden',mark:[{partId:7,value:5}],attend:[{lessonId:10,typeId:2}]}))}})
+  };
+  await choose(2);
+  const week=await call('teaching_week',dates);
+  assert.equal(week.entries.length,1);
+  const review=await call('lesson_review',{...dates,lessonKey:week.entries[0].lessonKey});
+  assert.equal(review.stats,null);
+  assert.equal(review.controls,1);
+  assert.equal((await call('lesson_review',{...dates,lessonKey:'a'.repeat(24)})).code,'LESSON');
+  await choose(5);
+  assert.equal((await call('my_classes'))[0].groupId,20);
+  assert.equal((await call('class_review',{...dates,groupId:22})).code,'CLASS');
+  assert.equal((await call('class_week',{...dates,groupId:20})).entries.length,1);
+  assert.equal((await call('school_review',dates)).code,'DENIED');
+  size=10;
+  await choose(3);
+  assert.equal((await call('school_week',dates)).days[0].potentialConflicts.length,1);
+  assert.equal((await call('school_review',dates)).stats.absenceRecords,10);
+  db.mock['/journal/getFullJur/']=()=>({journal:{groupId:99}});
+  assert.equal((await call('school_review',dates)).code,'SCOPE');
+});
+
+test('preflight expiry can recover before a role change, never replay an attempted switch',async t=>{
+  const {db,call,choose}=await connect(t);
+  const {roles}=await choose(0);
+  db.failure='/state';
+  assert.equal((await call('switch_role',{roleId:roles[1].roleId})).current,roles[1].roleId);
+  assert.equal(db.logins,2);
+  db.failure='/setUser/11';
+  const changes=()=>db.calls.filter(c=>c.path==='/setUser/11').length;
+  assert.equal((await call('switch_role',{roleId:roles[0].roleId})).code,'ROLE');
+  assert.equal(changes(),1);
+  assert.equal((await call('roles')).current,roles[1].roleId);
+  assert.equal(changes(),1);
+});
+
+test('capabilities agree with discovery, enforce read-only even with form support',async t=>{
+  for(const [forms,readOnly] of [[false,false],[true,false],[true,true]]) {
+    const {client,choose,call,db}=await connect(t,fixture(),forms,{readOnly});
+    const profile=await choose(0);
+    const names=(await client.listTools()).tools.map(tool=>tool.name);
+    for (const name of ['send_message','create_dialog']) {
+      assert.equal(names.includes(name),forms && !readOnly);
+      assert.equal(profile.roles[0].operations.includes(name),forms && !readOnly);
+    }
+    if (readOnly) {
+      assert.equal((await call('prepare_message',proposal)).code,'READ_ONLY');
+      assert.equal((await call('create_dialog',{contactId:'a'.repeat(24)})).code,'READ_ONLY');
+    }
+    assert.ok(!profile.roles[0].operations.includes('changes'));
+    assert.equal((await call('changes',{...term,...dates})).code,'DISABLED');
+    assert.equal(db.deliveries,0);
+  }
+});
+
+function gradeFixture(){
+  const db=fixture();
+  db.mock={
+    '/dict/periods/0':()=>({items:[{id:51,name:'А',date1:dates.from,date2:'2026-02-01'},
+      {id:52,name:'Б',date1:'2026-02-02',date2:'2026-02-08'}]}),
+    '/student/getDiaryPeriod_':url=>url.searchParams.get('eiId')==='51'?
+      [5,4,3].map((v,i)=>({unitId:81,startDt:['2026-01-12','2026-01-19','2026-01-26'][i],
+        part:[{lptName:'Тест',maxpoint:5,mrkWt:1,mark:[{markValue:v},{markValue:1,crUseId:3}]}]})):
+      [{unitId:81,startDt:'2026-02-02',part:[{maxpoint:5,mrkWt:2,mark:[{markValue:5}]}]}]
+  };
+  return db;
+}
+
+test('compare, trends, scenarios use real period boundaries, no criteria or finals',async t=>{
+  const {call,choose}=await connect(t,gradeFixture());
+  await choose(0);
+  const result=await call('compare_periods',{...term,secondPeriodId:52});
+  assert.equal(result.subjects[0].delta,1);
+  assert.equal(result.subjects[0].weightedDelta,1);
+  assert.equal(result.subjects[0].smallSample,true);
+  assert.equal((await call('compare_periods',{...term,secondPeriodId:51})).code,'DATE');
+  const trend=await call('trends',{...term,threshold:4.5,maximum:5});
+  assert.equal(trend.subjects[0].belowThreshold,true);
+  assert.equal(trend.subjects[0].recentDecline,true);
+  assert.equal(trend.subjects[0].byWorkType[0].numericCount,3);
+  const scenario={...term,subject:'Музыка',next:[{value:5,weight:2}]};
+  assert.equal((await call('simulate_marks',scenario)).after.weightedMean,4.4);
+  assert.equal((await call('simulate_marks',{...scenario,next:[{value:6}]})).code,'SCALE');
+  assert.equal((await call('simulate_marks',{...scenario,subject:'Му'})).code,'SCALE');
+  const mark={subject:'А',unit:1,value:'4',max:5};
+  assert.equal(compare([mark],[{...mark,max:10}])[0].delta,null);
+  assert.equal(compare([mark],[mark,{...mark,unit:2}])[0].delta,null);
+  assert.equal(compare([mark],[])[0].delta,null);
+});
+
+test('family and student plans, attendance dictionary, locked files and time range',async t=>{
+  const {db,call,choose}=await connect(t);
+  db.mock={
+    '/student/getPrsDiary':()=>({user:[{attend:[{lessonID:1,typeID:10},{lessonID:1,typeID:11}],
+      mark:[{lessonID:1,value:'5'}]}],lesson:[{date:dates.from,id:1,subject:'А',part:[
+        {cat:'DZ',ready:false,timeToComplite:20,hasTask:true,variant:[{file:[{fileName:'test.pdf'}]}]},
+        {cat:'KR',name:'Тест'}, {cat:'KR',viewLimitDt:'2100-01-01',name:'hidden',variant:[{file:[{fileName:'hidden'}]}]}]}]}),
+    '/journal/attends/dict':()=>[{id:10,typeCatCode:'PRES',isAbsence:true,name:'Отсутствие'},{id:11,typeCatCode:'COMM'}]
+  };
+  await choose(0);
+  const digest=await call('digest',{...dates,...term});
+  assert.equal(digest.lessons[0].files[0].name,'test.pdf');
+  assert.equal(digest.days[0].minutesKnown,20);
+  assert.equal(digest.days[0].notMarkedDone,1);
+  assert.equal(digest.days[0].tests,1);
+  assert.equal(digest.periodStatistics.subjects.length,1);
+  assert.equal((await call('family_summary',dates)).family[0].assessments.length,1);
+  assert.equal((await call('attendance',{...dates,...student,to:'2026-02-28'})).code,'DATE');
+  await choose(4);
+  assert.equal((await call('study_plan',{...dates,...student})).code,'SELF');
+  assert.equal((await call('attendance',dates)).records[0].absence,true);
+  db.mock['/student/getPrsDiary']=()=>({lesson:[],user:[{prsId:99}]});
+  assert.equal((await call('study_plan',dates)).code,'CHILD');
+});
+
+test('bounded inbox separates personal, group, action, announcement and skips secrets',async t=>{
+  const {db,call,choose}=await connect(t);
+  db.mock={
+    '/chat/threads':()=>[{threadId:61,dlgType:1,senderFio:'Контакт'},{threadId:62,dlgType:2,subject:'Группа',isAllowReplay:2}],
+    '/chat/messages':()=>[
+      {msgId:1,senderId:2,msgNum:1,msg:'Сможете?',sendDt:dates.from},
+      {msgId:2,senderId:1,msgNum:2,msg:'Да',replayToId:1,sendDt:dates.from},
+      {msgId:3,senderId:2,msgNum:3,msg:'Собрание. Подтвердите участие?',sendDt:dates.to},
+      {msgId:4,senderId:2,msgNum:4,msg:'Пароль hidden',sendDt:dates.to}]
+  };
+  await choose(0);
+  const result=await call('inbox',dates);
+  assert.equal(result.total,2);
+  assert.deepEqual(result.matches[0].labels,['possibleReply','action','announcement']);
+  assert.equal(result.matches[1].labels[0],'groupQuestion');
+  assert.equal((await call('search_messages',{text:'собран',dialogs:1})).total,1);
+  assert.equal((await call('search_messages',{text:'пароль'})).total,0);
+  assert.equal((await call('search_messages')).code,'ARGS');
+  assert.equal((await call('inbox',{dialogs:99})).code,'ARGS');
+});
+
+test('create a private dialog only with human approval and current contact, no automatic message',async t=>{
+  const {db,call,choose}=await connect(t);
+  let created=0;
+  db.mock={'/usr/getUserListSearch':()=>[{prsId:8,fio:'Контакт'}],
+    '/chat/privateThreads':()=>created?{8:61}:{},
+    '/chat/saveThread':(_,o)=>{created++; assert.equal(JSON.parse(o.body).interlocutor,8);return 61;}};
+  await choose(0);
+  const {contactId}=(await call('find_contacts',{name:'конт'})).matches[0];
+  assert.equal((await call('create_dialog',{contactId})).code,'CANCELLED');
+  assert.equal(created,0);
+  db.consent=true;
+  assert.equal((await call('create_dialog',{contactId})).created,true);
+  assert.equal((await call('create_dialog',{contactId})).created,false);
+  assert.equal(created,1);
+  assert.equal(db.deliveries,0);
+  await choose(1);
+  assert.equal((await call('create_dialog',{contactId})).code,'TARGET');
 });
 
 test('single-use human consent, fresh recipient and visibility, confirmed receipt',async t=>{

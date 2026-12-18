@@ -14,13 +14,15 @@ export const plain = value => typeof value !== 'string' ? '' : value
   .replace(/[\u0000-\u0008\u000b-\u001f\u202a-\u202e\u2066-\u2069]/gu, '').trim();
 
 const parent = ['students','periods','marks','statistics','schedule','homework',
-  'threads','messages','prepare_message','send_message'];
-const student = ['schedule','homework'];
-const teacher = ['my_lessons'];
-const office = ['school_day'];
+  'compare_periods','trends','simulate_marks','study_plan','material','attendance','family_summary','briefing','digest','changes','change_log',
+  'threads','messages','inbox','search_messages','find_contacts','create_dialog','prepare_message','send_message'];
+const student = ['schedule','homework','study_plan','material','attendance'];
+const teacher = ['my_lessons','teaching_week','lesson_review'];
+const office = ['school_day','school_week','school_review'];
 const policies = new Map([
   ['P', ['Родитель', parent]], ['S', ['Ученик', student]],
   ['T', ['Учитель', teacher]], ['TE', ['Педагог дополнительного образования', teacher]],
+  ['CT',['Классный руководитель',['my_classes','class_week','class_review']]],
   ['D', ['Директор', office]], ['DE', ['Заместитель директора', office]],
   ['A', ['Администрация', office]],
 ]);
@@ -55,5 +57,5 @@ export function account(state) {
   const current = user.currentPosition;
   const active = roles.find(r => r.uid === Number(current?.userId ?? user.userId) &&
     r.code === current?.posTypeCode && (current.orgId == null || r.org === Number(current.orgId)));
-  return { person, name, roles, active, children: current?.myChildren ?? user.myChildren };
+  return { person, name, roles, active, groups:current?.myGroups ?? [], children: current?.myChildren ?? user.myChildren };
 }

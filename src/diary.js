@@ -1,8 +1,8 @@
 import { plain, positive, requireThat } from './roles.js';
 
-const dayLength = 24 * 60 * 60_000;
-const midnight = date => Date.parse(date + 'T00:00:00+03:00');
-function day(value) {
+export const dayLength = 24 * 60 * 60_000;
+export const midnight = date => Date.parse(date + 'T00:00:00+03:00');
+export function day(value) {
   if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value)) return value.slice(0,10);
   if (typeof value !== 'number' && !/^\d{13}$/.test(value)) return null;
   const timestamp = new Date(Number(value) + 3 * 60 * 60_000);
@@ -13,7 +13,7 @@ export function list(data) {
   requireThat(!data?.noAccess && !rows?.noAccess && Array.isArray(rows));
   return rows;
 }
-function children(identity) {
+export function children(identity) {
   return list(identity.children).flatMap(child =>
     (child.userData?.length ? child.userData : [child]).filter(y => y.orgIsReady !== false).map(y => ({
       userId: Number(y.userId ?? child.userId), groupId: Number(y.groupId ?? child.groupId),
@@ -23,20 +23,20 @@ function children(identity) {
     })).filter(x => positive(x.userId) && positive(x.groupId)));
 }
 
-function pickChild(identity, args) {
+export function pickChild(identity, args) {
   const matches = children(identity).filter(x => x.userId === args.userId && x.groupId === args.groupId);
   requireThat(matches.length === 1, 'CHILD','Выберите ребёнка и класс из students.');
   return matches[0];
 }
 
-async function periods(query, group) {
+export async function periods(query, group) {
   const response = await query('/dict/periods/0?groupId=' + group);
   return list(response?.items ?? response).map(p => ({
     periodId: Number(p.id), name: plain(p.name), from: day(p.date1), to: day(p.date2),
   })).filter(p => positive(p.periodId));
 }
 
-export function grades(units, lessons, args, details) {
+export function grades(units, lessons, args, details, collect = false) {
   const byId = new Map(units.map(u => [u.unitId, { subject: plain(u.unitName), marks: [] }]));
   const all = [];
   for (const lesson of lessons) {
@@ -49,12 +49,15 @@ export function grades(units, lessons, args, details) {
     for (const part of lesson.part ?? []) for (const mark of part.mark ?? []) {
       if (mark.crUseId || mark.markValue == null || mark.markValue === '') continue;
       const item = { date, subject: row.subject, type: plain(part.lptName), entered: day(mark.markDt),
-        value: plain(String(mark.markValue)), max: Number(part.maxpoint) || null,
+        value: plain(String(mark.markValue)), max: Number(part.maxpoint ?? part.maxPoint) || null,
         weight: Number(part.mrkWt) || null, scale: plain(part.markSysCode) || part.markSysId };
+      if (collect) Object.assign(item,{ unit:lesson.unitId, lesson:lesson.lessonId ?? lesson.id,
+        part:part.partId ?? part.id, id:mark.markId ?? mark.id });
       row.marks.push(item);
       all.push(item);
     }
   }
+  if (collect) return all;
   if (details) {
     const offset = args.offset ?? 0;
     all.sort((a,b) => b.date.localeCompare(a.date));
@@ -63,7 +66,12 @@ export function grades(units, lessons, args, details) {
   }
   const subjects = [];
   for (const { subject, marks } of byId.values()) {
-    if (!marks.length) continue;
+    if (marks.length) subjects.push({subject,...summarize(marks)});
+  }
+  return { subjects, note: 'Только текущие отметки по датам уроков. Отдельные критерии исключены. Средние по разным шкалам не объединяются.' };
+}
+
+export function summarize(marks) {
     const counts = new Map();
     const scales = new Set();
     let n = 0, sum = 0, weighted = 0, weights = 0, missing = false;
@@ -79,26 +87,27 @@ export function grades(units, lessons, args, details) {
       else { weights += m.weight; weighted += value * m.weight; }
     }
     const mean = (v, k) => k && scales.size === 1 ? Number((v/k).toFixed(2)) : null;
-    subjects.push({ subject, numericCount: n, counts: Object.fromEntries(counts),
-      simpleMean: mean(sum,n), weightedMean: missing ? null : mean(weighted,weights) });
-  }
-  return { subjects, note: 'Только текущие отметки по датам уроков. Отдельные критерии исключены. Средние по разным шкалам не объединяются.' };
+    return { numericCount: n, counts: Object.fromEntries(counts),
+      scale: scales.size === 1 ? JSON.parse([...scales][0]) : null,
+      simpleMean: mean(sum,n), weightedMean: missing ? null : mean(weighted,weights) };
 }
 
-function windowFor(args) {
+export function windowFor(args) {
   const start = midnight(args.from);
   const end = midnight(args.to) + dayLength;
   requireThat(end > start && end - start <= dayLength * 7, 'DATE','Нужен диапазон от 1 до 7 дней.');
   return { start, end };
 }
 
-function assignments(lesson) {
+export function assignments(lesson) {
   return (lesson.part ?? []).filter(p => p.cat === 'DZ' && p.hasTask).map(p => {
     const unlock = p.viewLimitDt;
     if (unlock && !(new Date(unlock).getTime() <= Date.now())) return { locked: true };
     const variant = p.variant?.[0];
     return { task: plain(p.name), text: plain(variant?.text || variant?.preview).slice(0,4000),
-      files: variant?.file?.length ?? 0 };
+      files: variant?.file?.length ?? 0, minutes: Number(p.timeToComplite) > 0 ? Number(p.timeToComplite) : null,
+      ready: p.ready == null ? null : [1,true,'1'].includes(p.ready),
+      submitted: p.pupilResultCnt == null ? null : Number(p.pupilResultCnt)>0 };
   });
 }
 
@@ -111,6 +120,8 @@ export async function diary(tool, args, identity, query) {
     requireThat(positive(person), 'CHILD','В eSchool нет идентификатора ученика.');
     const {start, end} = windowFor(args);
     const data = await query('/student/getPrsDiary?' + new URLSearchParams({prsId:person,d1:start,d2:end}));
+    requireThat(!data?.user || (Array.isArray(data.user) && data.user.length<=1 &&
+      (!data.user[0]?.prsId || Number(data.user[0].prsId)===person)), 'CHILD','Не подтверждён ученик.');
     return list(data?.lesson).map(l => {
       const date = day(l.date);
       requireThat(date);
@@ -130,6 +141,7 @@ export async function diary(tool, args, identity, query) {
   const suffix = '?' + new URLSearchParams({userId:child.userId,eiId:period.periodId});
   const units = list(await query('/student/getDiaryUnits/' + suffix));
   const lessons = list(await query('/student/getDiaryPeriod_' + suffix));
+  if (tool === 'raw') return { period,from,to, marks:grades(units,lessons,{...args,from,to},false,true) };
   return { period, from, to, ...grades(units,lessons,{...args,from,to},tool === 'marks') };
 }
 
@@ -147,7 +159,7 @@ export async function staff(tool, args, identity, query) {
     requireThat(date);
     if (midnight(date) < start || midnight(date) >= end) continue;
     if (own) {
-      if (l.teacherId != null && Number(l.teacherId) !== identity.active.uid) continue;
+      if (Number(l.teacherId)!==identity.active.uid && Number(l.factTeacherId)!==identity.active.uid) continue;
       view.push({date, lesson:l.lessonNum, subject:plain(l.unitName), className:plain(l.groupName),
         room:plain(l.classroomName)});
     } else {
