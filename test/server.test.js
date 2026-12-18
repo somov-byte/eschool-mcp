@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {randomBytes} from 'node:crypto';
 import {historyStore,clearHistory,snapshotOf} from '../src/history.js';
 import {compare} from '../src/analysis.js';
+import {openVault} from '../src/vault.js';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -247,6 +248,19 @@ test('draft is bound to sender and invalidated even when switching back',async t
   await choose(1); await choose(0);
   assert.equal((await call('send_message',{draftId})).code,'DRAFT');
   assert.equal(db.deliveries,0);
+});
+
+test('keyring initialization is lazy, retries on recovery and suppresses native errors',async ()=>{
+  let attempts=0;
+  const vault=await openVault(()=>{
+    if (++attempts===1) throw Error('hidden');
+    return {getPassword:()=>null};
+  });
+  assert.equal(attempts,0);
+  assert.throws(()=>vault.read(),err=>err.code==='VAULT' && !err.message.includes('hidden'));
+  assert.equal(vault.read(),null);
+  assert.equal(vault.read(),null);
+  assert.equal(attempts,2);
 });
 
 test('materials require an exact fresh diary match and validated file format',async t=>{
