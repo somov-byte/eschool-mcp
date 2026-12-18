@@ -2,6 +2,11 @@ import {createHash} from 'node:crypto';
 import { plain, positive, requireThat } from './roles.js';
 import { day, list, midnight, windowFor } from './diary.js';
 
+const yes=v=>[true,1,'1'].includes(v);
+// В журнале урока у вида работы нет cat, тип виден только по названию.
+const isTask=p=>(p.cat==null || p.cat==='DZ') && yes(p.hasTask);
+const isControl=p=>p.cat==='KR' || (p.cat==null && /^контрольная/i.test(plain(p.lptName)));
+
 function classes(identity) {
   return list(identity.groups).filter(g=>positive(g.groupId) && (g.orgId==null || g.orgId===identity.active.org))
     .map(g=>({groupId:g.groupId,name:plain(g.groupName)}));
@@ -32,8 +37,9 @@ function week(rows,role,office) {
     const slots=new Map(), workload=new Map();
     let substitutions=0,missingTeacher=0,missingRoom=0;
     for (const l of lessons) {
-      const teacher=l.factTeacherId || l.teacherId;
-      if (l.factTeacherId && l.teacherId && l.factTeacherId!==l.teacherId) substitutions++;
+      // В расписании организации (type=ORG) учитель приходит только в tchArray, замена — флагом isSubst.
+      const teacher=l.factTeacherId || l.teacherId || l.tchArray?.[0]?.tId;
+      if ((l.factTeacherId && l.teacherId && l.factTeacherId!==l.teacherId) || yes(l.isSubst)) substitutions++;
       if (teacher) workload.set(teacher,(workload.get(teacher)??0)+1);
       else missingTeacher++;
       if (!l.classroomName) missingRoom++;
@@ -69,7 +75,7 @@ async function review(rows,role,args,query) {
   requireThat(sample.length,'LESSON','Нет подтверждённых занятий для проверки.');
   const dict=list(await query('/journal/attends/dict'));
   const pupils=new Set(), types=new Map(), distribution=new Map();
-  let absent=0,unresolved=0,withMarks=0,withTasks=0,recorded=0,controls=0;
+  let withoutValue=0,absent=0,unresolved=0,withMarks=0,withTasks=0,recorded=0,controls=0;
   for (const l of sample) {
     const params=new URLSearchParams({groupId:l.groupId,unitId:l.unitId,lesId:l.lessonId,oneLesson:true});
     const data=await query('/journal/getFullJur/?'+params);
@@ -79,12 +85,14 @@ async function review(rows,role,args,query) {
     const lesson=list(j.lesson).find(v=>v.id===l.lessonId);
     requireThat(lesson && (!own || !lesson.factTeacherId || lesson.factTeacherId===role.uid),'SCOPE','Урок не подтверждён.');
     const parts=list(lesson.part);
-    if (parts.some(p=>p.cat==='DZ' && p.hasTask)) withTasks++;
-    if (parts.some(p=>p.cat==='KR')) controls++;
+    if (parts.some(isTask)) withTasks++;
+    if (parts.some(isControl)) controls++;
     let marked=false;
     for (const u of list(j.user)) {
-      if (!positive(u.userId)) continue;
-      pupils.add(u.userId);
+      // В реальном журнале ученик приходит с полем id, в синтетических данных — userId.
+      const pupil=u.userId ?? u.id;
+      if (!positive(pupil)) continue;
+      pupils.add(pupil);
       for (const a of u.attend ?? []) {
         if (a.lessonId!==l.lessonId) continue;
         const type=dict.find(t=>t.id===a.typeId);
@@ -99,8 +107,9 @@ async function review(rows,role,args,query) {
         const type=plain(part.lptName)||'Без типа';
         types.set(type,(types.get(type)??0)+1);
         const label=m.value??m.markValue;
+        if (label==null) withoutValue++;
         if (label!=null && /^\d+([.,]\d+)?$/.test(String(label))) {
-          const key=JSON.stringify([part.markSysId??null,part.maxpoint??null,String(label)]);
+          const key=JSON.stringify([part.markSysId??null,part.maxpoint??part.maxPoint??null,String(label)]);
           distribution.set(key,(distribution.get(key)??0)+1);
         }
       }
@@ -108,7 +117,9 @@ async function review(rows,role,args,query) {
     if (marked) withMarks++;
   }
   const stats=pupils.size<10 ? null : {absenceRecords:absent,unresolved,marks:recorded,byType:Object.fromEntries(types),
-    numericDistribution:[...distribution].map(([key,count])=>({scaleMaxValue:JSON.parse(key),count}))};
+    numericDistribution:[...distribution].map(([key,count])=>({scaleMaxValue:JSON.parse(key),count})),
+    // Журнал отдаёт отметку кодом markValId без балла. Такие отметки не входят в распределение.
+    marksWithoutValue:withoutValue};
   return {checked:sample.length,eligible:valid.length,withMarks,withTasks,controls,
     nextOffset:offset+sample.length<valid.length?offset+sample.length:null,stats,
     note:'Только выбранные занятия. При менее чем десяти учетных записях подробности скрыты. Распределение включает только явно числовые значения. Отсутствие отметок не доказывает, что журнал не заполнен.'};

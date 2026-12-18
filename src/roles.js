@@ -25,6 +25,8 @@ const policies = new Map([
   ['CT',['Классный руководитель',['my_classes','class_week','class_review']]],
   ['D', ['Директор', office]], ['DE', ['Заместитель директора', office]],
   ['A', ['Администрация', office]],
+  // Сотрудник школы: сайт даёт ему расписание всей организации и журналы уроков (проверено 2026-12-18).
+  ['AC', ['Сотрудник', office]],
 ]);
 export const controls = ['roles','switch_role','resume_login'];
 export const available = role => [...controls, ...(policies.get(role?.code)?.[1] ?? [])];

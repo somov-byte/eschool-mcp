@@ -551,6 +551,48 @@ test('delivery failure never replays and clears the draft',async t=>{
   assert.equal(db.deliveries,1);
 });
 
+test('school employee (AC) gets office reports; teacher and substitution from tchArray and isSubst',async t=>{
+  const {db,call,choose}=await connect(t);
+  db.positions.push({...parent,userId:96,posTypeCode:'AC',posName:'Сотрудник'});
+  // Форма строки как в ответе type=ORG: учитель в tchArray, без teacherId и factTeacherId.
+  const row={unitId:30,orgId:21,lessonNum:1,lessonDt:dates.from,isSubst:false,classroomName:'А'};
+  db.mock={'/lesson/schedule':()=>[
+    {...row,lessonId:10,groupId:20,tchArray:[{tId:13}]},
+    {...row,lessonId:11,groupId:22,tchArray:[{tId:13}],isSubst:1},
+    {...row,lessonId:12,groupId:23,lessonNum:2,tchArray:[{tId:17}]},
+  ],
+  '/journal/attends/dict':()=>[{id:2,isAbsence:1}],
+  // Форма журнала урока: ученик с id, отметка кодом markValId, у вида работы нет cat.
+  '/journal/getFullJur/':url=>{
+    const lesId=Number(url.searchParams.get('lesId'));
+    return {journal:{groupId:Number(url.searchParams.get('groupId')),unitId:30,
+      lesson:[{id:lesId,part:lesId===10?[{id:7,typeId:5,lptName:'Контрольная работа',hasTask:1}]:[]}],
+      user:Array.from({length:10},(_,i)=>({id:i+1,lastName:'hidden',
+        mark:lesId===10?[{id:100+i,markValId:3,partId:7}]:[],attend:[{lessonId:lesId,typeId:2}]}))}};
+  }};
+  const selection=await choose(5);
+  assert.equal(selection.roles[5].role,'Сотрудник');
+  assert.deepEqual(selection.roles[5].operations,
+    ['roles','switch_role','resume_login','school_day','school_week','school_review']);
+  const day=(await call('school_week',dates)).days[0];
+  assert.equal(day.entries,3);
+  assert.equal(day.missingTeacher,0);
+  assert.equal(day.substitutions,1);
+  assert.equal(day.maxEntriesPerTeacher,2);
+  assert.equal(day.potentialConflicts.length,2);
+  const review=await call('school_review',dates);
+  assert.equal(review.checked,3);
+  assert.equal(review.withMarks,1);
+  assert.equal(review.controls,1);
+  assert.equal(review.withTasks,1);
+  assert.equal(review.stats.absenceRecords,30);
+  assert.equal(review.stats.marks,10);
+  assert.equal(review.stats.marksWithoutValue,10);
+  assert.deepEqual(review.stats.numericDistribution,[]);
+  assert.equal((await call('students')).code,'DENIED');
+  assert.equal((await call('my_lessons',dates)).code,'DENIED');
+});
+
 test('unknown positions receive only role controls',async t=>{
   const {call,choose,db}=await connect(t);
   db.positions.push({...parent,userId:95,posTypeCode:'OTHER'});
