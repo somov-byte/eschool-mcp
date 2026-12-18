@@ -1,0 +1,15 @@
+node_modules/
+.DS_Store
+*.log
+.env*
+*.tgz
+*.pem
+*.key
+*.dpapi
+*.lkeys
+.mcp.json
+.codex/
+.vscode/
+.idea/
+coverage/
+tmp/
