@@ -111,6 +111,29 @@ export function assignments(lesson) {
   });
 }
 
+// Итоговые оценки учителя за выбранные периоды. Пока период не закрыт, оценка может измениться.
+async function finals(args, child, terms, query) {
+  const chosen = [...new Set(args.periodIds)].map(id => terms.find(t => t.periodId === id));
+  requireThat(chosen.every(Boolean), 'PERIOD','Выберите периоды из periods.');
+  const text = v => v == null || v === '' ? null : plain(String(v)) || null;
+  const subjects = new Map();
+  for (const period of chosen) {
+    const suffix = '?' + new URLSearchParams({userId:child.userId,eiId:period.periodId});
+    for (const u of list(await query('/student/getDiaryUnits/' + suffix))) {
+      const subject = plain(u.unitName);
+      const average = u.overMark == null || u.overMark === '' ? NaN : Number(u.overMark);
+      const entry = { periodId: period.periodId, final: text(u.totalMark), suggested: text(u.sugTotalMark),
+        average: Number.isFinite(average) ? Math.round(average * 100) / 100 : null };
+      if (!subject || (entry.final == null && entry.suggested == null && entry.average == null)) continue;
+      const key = u.unitId ?? subject;
+      if (!subjects.has(key)) subjects.set(key, { subject, periods: [] });
+      subjects.get(key).periods.push(entry);
+    }
+  }
+  return { periods: chosen, subjects: [...subjects.values()],
+    note: 'final — оценка учителя, до конца периода она может измениться. suggested — подсказка eSchool по среднему. average — средний балл eSchool. Нечисловые итоги передаются как есть.' };
+}
+
 export async function diary(tool, args, identity, query) {
   if (tool === 'students') return children(identity).map(({person,...view}) => view);
   if (tool === 'schedule' || tool === 'homework') {
@@ -134,6 +157,7 @@ export async function diary(tool, args, identity, query) {
   const child = pickChild(identity, args);
   const terms = await periods(query,child.groupId);
   if (tool === 'periods') return terms;
+  if (tool === 'final_marks') return finals(args, child, terms, query);
   const period = terms.find(t => t.periodId === args.periodId);
   requireThat(period, 'PERIOD','Выберите период из periods.');
   const from = args.from ?? period.from, to = args.to ?? period.to;

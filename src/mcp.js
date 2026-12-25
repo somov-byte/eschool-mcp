@@ -36,6 +36,8 @@ define('students','Родитель. Доступные дети и классы
 define('periods','Родитель. Периоды по паре userId и groupId из students.',child,diary);
 define('marks','Родитель. Оценки за уроки без итоговых, до 100 за страницу. Даты включительно.',{...period,offset:z.int().nonnegative().optional()},diary);
 define('statistics','Родитель. Текущие оценки из периода. Распределение, простое среднее и среднее с весами.',period,diary);
+define('final_marks','Родитель. Итоговые оценки учителя за четверть, полугодие или год, подсказка eSchool и средний балл. До четырёх периодов для сравнения.',
+  {...child,periodIds:z.array(id).min(1).max(4)},diary);
 define('schedule','Расписание до 7 дней включительно. Родитель указывает ID из students, ученик без ID.',week,diary);
 define('homework','Домашние задания до 7 дней. Родитель указывает ID из students, ученик без ID.',week,diary);
 define('my_lessons','Учитель. Личное расписание до 7 дней.',dates,staff);

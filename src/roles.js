@@ -13,7 +13,7 @@ export const plain = value => typeof value !== 'string' ? '' : value
     ({'&amp;':'&','&lt;':'<','&gt;':'>','&quot;':'"','&nbsp;':' ','&#34;':'"','&#39;':"'",'&#43;':'+'})[s])
   .replace(/[\u0000-\u0008\u000b-\u001f\u202a-\u202e\u2066-\u2069]/gu, '').trim();
 
-const parent = ['students','periods','marks','statistics','schedule','homework',
+const parent = ['students','periods','marks','statistics','final_marks','schedule','homework',
   'compare_periods','trends','simulate_marks','study_plan','material','attendance','family_summary','briefing','digest','changes','change_log',
   'threads','messages','inbox','search_messages','find_contacts','create_dialog','prepare_message','send_message'];
 const student = ['schedule','homework','study_plan','material','attendance'];

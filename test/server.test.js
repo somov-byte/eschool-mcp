@@ -184,6 +184,26 @@ test('children, period boundaries, marks and statistics',async t=>{
   assert.equal((await call('marks',term)).marks.length,3);
 });
 
+test('final marks across periods: teacher mark, suggestion and average, per subject',async t=>{
+  const {db,call,choose}=await connect(t);
+  db.mock={
+    '/dict/periods/0':()=>({items:[{id:51,name:'1 четверть',date1:'2026-09-01',date2:'2026-10-27'},
+      {id:52,name:'2 четверть',date1:'2026-11-05',date2:'2026-12-26'}]}),
+    '/student/getDiaryUnits/':url=>({result:url.searchParams.get('eiId')==='51'
+      ? [{unitId:81,unitName:'Музыка',totalMark:4,sugTotalMark:'4',overMark:4.2},{unitId:82,unitName:'Беседы'}]
+      : [{unitId:81,unitName:'Музыка',totalMark:'5',sugTotalMark:'4',overMark:'4.456'},{unitId:83,unitName:'Труд',totalMark:'зч'}]}),
+  };
+  await choose(0);
+  const report=await call('final_marks',{...student,periodIds:[51,52]});
+  assert.deepEqual(report.periods.map(p=>p.name),['1 четверть','2 четверть']);
+  assert.deepEqual(report.subjects.find(s=>s.subject==='Музыка').periods,
+    [{periodId:51,final:'4',suggested:'4',average:4.2},{periodId:52,final:'5',suggested:'4',average:4.46}]);
+  assert.equal(report.subjects.find(s=>s.subject==='Труд').periods[0].final,'зч');
+  assert.ok(!report.subjects.some(s=>s.subject==='Беседы'));
+  assert.equal((await call('final_marks',{...student,periodIds:[51,53]})).code,'PERIOD');
+  assert.equal((await call('final_marks',{...student,periodIds:[]})).code,'ARGS');
+});
+
 test('mixed scales not averaged, zero and nonnumeric included in counts',()=>{
   const result=grades([{unitId:1,unitName:'Тест'}],[{unitId:1,startDt:dates.from,part:[
     {maxpoint:10,mark:[{markValue:0}]},{maxpoint:5,mark:[{markValue:4}]}]}],dates,false);
